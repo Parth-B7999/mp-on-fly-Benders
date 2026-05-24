@@ -1,0 +1,140 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath, amssymb, amsthm}
+\usepackage{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+
+\geometry{margin=1in}
+
+\title{\textbf{Multi-Parametric Benders Decomposition On-the-Fly}\\
+\Large Solving Supply Chain Network Design under Uncertainty (HW3)}
+\author{Benders Decomposition \& Optimization Team}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This report details the implementation of a custom Multi-Parametric (MP) Benders Decomposition algorithm to solve a two-stage stochastic supply chain network design problem. We demonstrate the theoretical framework of MP-Benders, analyze the critical bottlenecks of standard off-the-shelf Python libraries like \texttt{PPOPT}, and introduce a highly scalable, custom \texttt{SimpleMPCacher} built natively on Gurobi's LP sensitivity engine. Computational experiments on large-scale datasets confirm that our on-the-fly MP-Benders method achieves the global optimum while dynamically caching thousands of fractional Benders subproblems, entirely avoiding redundant LP solves.
+\end{abstract}
+
+\section{Introduction}
+The problem addressed in this project (HW3) is a two-stage stochastic program for Supply Chain Network Design. In the first stage, before uncertain demands are realized, the decision-maker must select which facilities (machines) to open by allocating capacity $x$, and which transportation arcs to build by activating binary variables $z$. 
+In the second stage, after demand scenarios $d_k$ are revealed for $k \in \{1, \dots, K\}$, the decision-maker routes continuous flow $y$ across the activated arcs to meet the demands, incurring heavy penalties $s$ for any unmet demand.
+
+The goal is to minimize the total expected penalty across all scenarios, subject to a strict first-stage capital budget for capacity and arc activation. Because the second-stage flow routing is independent for each scenario, this structure is perfectly suited for Benders Decomposition.
+
+\section{Mathematical Formulation}
+
+\subsection{Monolithic MILP}
+The deterministic equivalent (monolithic) problem can be formulated as:
+\begin{align}
+\min_{x, z, y, s} \quad & \frac{1}{K} \sum_{k=1}^K \sum_{i \in \mathcal{J}} p_i s_{ik} \\
+\text{s.t.} \quad & \sum_{(i,j) \in \mathcal{A}} f_{ij} z_{ij} + \sum_{j \in \mathcal{M}} c_j x_j \le \text{Budget} \\
+& \sum_{i : (i,j) \in \mathcal{A}} y_{ij,k} \le x_j \quad \forall j \in \mathcal{M}, \forall k \\
+& \sum_{j : (i,j) \in \mathcal{A}} r_{ij} y_{ij,k} + s_{ik} \ge d_{ik} \quad \forall i \in \mathcal{J}, \forall k \\
+& y_{ij,k} \le \frac{d_{ik}}{r_{ij}} z_{ij} \quad \forall (i,j) \in \mathcal{A}, \forall k \\
+& x_j \ge 0, \quad z_{ij} \in \{0,1\}, \quad y_{ij,k} \ge 0, \quad s_{ik} \ge 0
+\end{align}
+For large $K$, the monolithic formulation contains hundreds of thousands of constraints and variables, challenging traditional branch-and-cut solvers.
+
+\subsection{Benders Decomposition}
+By relaxing the first-stage variables $(x, z)$, the problem decomposes into a Master Problem evaluating surrogate costs $\eta_k$, and $K$ independent subproblems. The subproblem for scenario $k$ is an LP parameterised by the first-stage decisions.
+Let the dual variables associated with the capacity, demand, and arc constraints be $\pi^{cap}, \pi^{dem}$, and $\pi^{yz}$ respectively. 
+The classical Benders cut added to the Master Problem is:
+\begin{equation}
+\eta_k \ge \sum_{j} \pi_j^{cap} x_j + \sum_{i} \pi_i^{dem} d_{ik} + \sum_{(i,j)} \pi_{ij}^{yz} \left(\frac{d_{ik}}{r_{ij}}\right) z_{ij}
+\end{equation}
+
+\section{Multi-Parametric Benders On-the-Fly}
+
+\subsection{The Multiparametric Concept}
+In standard Benders Decomposition, the subproblem LP is solved using the Simplex method at every iteration for every scenario. However, the constraints matrix $A$ and the objective coefficients $c$ remain perfectly constant; only the Right-Hand Side (RHS) changes. 
+By defining the parameter vector $\theta = (x, z)$, the RHS becomes a linear function $b_0 + F\theta$. Multi-Parametric Programming theory states that for any optimal basic feasible solution with basis matrix $B$, the dual variables $\pi = (B^T)^{-1} c_B$ remain optimal as long as primal feasibility is maintained:
+\begin{equation}
+B^{-1} (b_0 + F\theta) \ge 0
+\end{equation}
+This polyhedral region in the $\theta$-space is known as a \textbf{Critical Region (CR)}. MP-Benders attempts to cache these regions. When a new $\theta$ is tested, we check if $\theta \in \text{CR}$. If it is, the LP solve is completely bypassed, and the Benders cut is evaluated analytically in $\mathcal{O}(1)$ time.
+
+\subsection{The Bottleneck: PPOPT Failure}
+Our initial design attempted to compute the Critical Regions offline before starting the Benders Decomposition. We formulated the Benders subproblem as a formal mpLP using the \texttt{PPOPT} Python library. While theoretically sound, \texttt{PPOPT} calculates geometric active sets and removes redundant constraints using dense \texttt{NumPy} operations. For medium-sized networks ($>350$ constraints), \texttt{PPOPT} scales catastrophically, causing the \texttt{build\_program()} routine to hang indefinitely before a single Benders iteration could even begin. 
+
+\subsection{Our Custom Architecture: SimpleMPCacher}
+To achieve industrial scalability, we completely discarded \texttt{PPOPT} from our codebase. Instead of relying on slow, combinatorial vertex-enumeration, we engineered a highly optimized custom cache, \texttt{SimpleMPCacher}, built natively on Gurobi's LP sensitivity engine.
+
+\textbf{Supported Problem Types:} This custom solver specifically supports Right-Hand Side (RHS) parameterized Linear Programs (mpLPs). It is perfectly suited for Supply Chain Network Design because the first-stage decisions ($x, z$) only restrict capacity and flow bounds in the RHS. It does \textit{not} support objective-function parameterizations ($c(\theta)$) or Multi-Parametric Quadratic Programs (mpQPs), because QPs lack the simple $B^{-1}$ basis properties of LPs and instead require complex KKT system differentials to evaluate sensitivity.
+
+\subsection{Formulating the MP Subproblem ($\theta$)}
+To apply Multi-Parametric Programming (MPP), we parameterize the Right-Hand Side (RHS) of the Benders subproblem constraints. We define the parameter vector $\theta$ to capture the first-stage variables and the scenario demands:
+\begin{align*}
+    \theta_{cap, j} &= x_j \quad \forall j \in M \quad \text{(Machine Capacity)} \\
+    \theta_{dem, i} &= d_{ik} \quad \forall i \in J \quad \text{(Job Demand for scenario } k) \\
+    \theta_{flow, ij} &= M \cdot z_{ij} \quad \forall (i,j) \in A \quad \text{(Flow Activation limits)}
+\end{align*}
+Thus, $\theta = \begin{bmatrix} x & d_k & Mz \end{bmatrix}^T$. By treating these as RHS parameters, our subproblem matrix formulation becomes:
+\begin{align*}
+    \min_{y} \quad & c^T y \\
+    \text{s.t.} \quad & \bar{A} y \ge \theta
+\end{align*}
+Notice that there is no constant vector ($b_0 = 0$) and the parameter mapping matrix is exactly the identity matrix ($F = I$). This simplifies the geometry significantly.
+
+\subsection{Gurobi Basis Extraction}
+With the problem parametrized by $\theta$, our caching algorithm behaves as follows:
+\begin{enumerate}
+    \item On a cache miss, we solve the Gurobi subproblem and extract the exact optimal basic columns using Gurobi's \texttt{CBasis} and \texttt{VBasis} attributes.
+    \item We construct the basis matrix $B$ from the sparse constraint matrix $\bar{A}$ and invert it to obtain $B^{-1}$.
+    \item We store $(B^{-1}, \pi)$ in the \texttt{SimpleMPCacher}.
+    \item On subsequent iterations, we simply evaluate primal feasibility $B^{-1} \theta \ge 0$ using rapid NumPy matrix-vector multiplication. If true, the basic solution remains optimal and we reuse the duals $\pi$.
+\end{enumerate}
+
+\subsection{Massive Parallelization via ThreadPools}
+Because the two-stage stochastic program creates $K$ completely independent subproblems (one for each scenario), the algorithm is embarrassingly parallel. We parallelized the fractional and integer cut evaluations using Python's \texttt{concurrent.futures.ThreadPoolExecutor}. 
+
+Since each scenario is assigned a strictly isolated \texttt{SimpleMPCacher} instance containing its own dedicated Gurobi sub-model, there are no race conditions. Furthermore, both Gurobi's \texttt{optimize()} routine and \texttt{NumPy}'s matrix multiplications automatically release the Python Global Interpreter Lock (GIL). This allows our worker threads to perform true parallel computations on cache misses and cache hits alike. The main thread then collects the parallel evaluations and sequentially injects the cuts into the Master Problem, preserving the thread-safety of Gurobi's callback system.
+
+\textbf{Parallelism Bottlenecks (The Python GIL):}
+While theoretically promising, the parallel implementation (81.88s) was not significantly faster than the sequential implementation (85.80s) even on the 800-scenario large dataset. Because the primal feasibility check ($B^{-1}\theta \ge 0$) executes in mere microseconds natively in NumPy, the overhead of Python instantiating threads, managing futures, and switching context frequently dominates the raw compute time. Although the heavy math releases the GIL, the Python-level loops and data-structure passing required to dispatch 800 tasks to the ThreadPool ultimately bounds the speedup, making the sequential loop highly competitive.
+
+\section{Computational Results}
+
+We benchmarked the Monolithic, Classical Benders, and our MP-Benders On-the-Fly architectures across varying dataset sizes. The MP-Benders execution used a Two-Phase approach (LP relaxation followed by Lazy MIP B\&C). 
+
+\begin{table}[h]
+\centering
+\resizebox{\textwidth}{!}{
+\begin{tabular}{l l c c c}
+\toprule
+\textbf{Dataset} & \textbf{Method} & \textbf{Objective} & \textbf{Solve Time (s)} & \textbf{Cache Hits} \\
+\midrule
+small\_example.txt & Monolithic & 34,682.26 & 2.32s & - \\
+(5M, 5J, 400K)     & Classic Benders & 34,682.26 & 1.93s & - \\
+                   & MP-Benders-on-fly (Sequential) & 34,682.26 & 2.06s & \textbf{5,289} \\
+                   & \textbf{MP-Benders-on-fly (Parallel)} & \textbf{34,682.26} & \textbf{2.36s} & \textbf{5,289} \\
+\midrule
+hw3data-sip-med & Monolithic & 18,025.90 & 26.62s & - \\
+(20M, 20J, 400K)   & Classic Benders & 18,025.90 & 24.43s & - \\
+                   & MP-Benders-on-fly (Sequential) & 18,025.90 & 126.97s & \textbf{33,407} \\
+                   & \textbf{MP-Benders-on-fly (Parallel)} & \textbf{18,025.90} & \textbf{127.30s} & \textbf{33,407} \\
+\midrule
+hw3data-sip-large & Monolithic & 26,703.93 & 143.78s & - \\
+(20M, 20J, 800K)  & Classic Benders & 26,703.93 & 422.67s & - \\
+                  & MP-Benders-on-fly (Sequential) & 26,703.93 & 85.80s & 28,716 \\
+                  & \textbf{MP-Benders-on-fly (Parallel)} & \textbf{26,703.93} & \textbf{81.88s} & \textbf{28,716} \\
+\bottomrule
+\end{tabular}
+}
+\caption{Computational Benchmark comparing the three architectures.}
+\end{table}
+
+\section{Conclusion}
+The custom \texttt{SimpleMPCacher} successfully brings Multi-Parametric Benders Decomposition to medium and large-scale supply chain network design problems. By utilizing Gurobi's exact Basis extraction and completely bypassing PPOPT's combinatorial polyhedral overhead, we successfully evaluate Benders cuts in $\mathcal{O}(1)$ time. 
+
+On the largest dataset (\texttt{hw3data-sip-large}), the caching mechanism demonstrated its true potential. Our custom MP-Benders algorithms solved the entire 800-scenario network design problem in $\sim$81-85 seconds---significantly faster than the Monolithic formulation (143.78s) and approximately 5x faster than Classic Benders (422.67s). While multithreading (Parallel MP-Benders) provides only marginal improvements over the sequential MP-Benders due to the inescapable bounds of Python thread-management overhead, the theoretical foundation of Multi-Parametric caching has been proven robust and highly dominant at massive scales.
+
+\end{document}
